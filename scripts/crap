@@ -158,7 +158,8 @@ def render_text(functions, offenders, args):
     lines = [f"{'CRAP':>7} {'CC':>4} {'detekt':>6} {'cov':>5}  function"] if shown else []
     for f in shown:
         detekt = "-" if f.detekt_complexity is None else str(f.detekt_complexity)
-        lines.append(f"{f.crap:7.1f} {f.complexity:4d} {detekt:>6} {f.coverage:5.0%}  {f.function}  ({f.source}:{f.line})")
+        where = f"{f.source}:{f.line}" if f.line else f.source
+        lines.append(f"{f.crap:7.1f} {f.complexity:4d} {detekt:>6} {f.coverage:5.0%}  {f.function}  ({where})")
     verdict = "FAIL" if offenders else "OK"
     lines.append(f"crap: {verdict} - {len(offenders)} of {len(functions)} functions at CRAP >= {args.threshold:g}")
     return "\n".join(lines)

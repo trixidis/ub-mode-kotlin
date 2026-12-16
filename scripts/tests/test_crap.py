@@ -72,6 +72,10 @@ class Gate(unittest.TestCase):
         code, _, _ = run("--exclude", r"lambda|classify|noComplexity", KOVER)
         self.assertEqual(code, 0)
 
+    def test_location_omits_line_when_the_report_has_none(self):
+        _, out, _ = run(KOVER)
+        self.assertIn("(Kover.kt)", out)
+
     def test_missing_report_is_a_usage_error(self):
         code, _, err = run("does-not-exist.xml")
         self.assertEqual(code, 2)
