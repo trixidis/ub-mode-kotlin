@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Structural duplication gate for Kotlin, in the spirit of unclebob/dryer.
+
+Each function (top-level, member or local) is one unit. Its tokens are
+normalized: locals, parameters, properties and types become ID, literals
+become NUM/STR/CHAR, comments vanish. Called functions keep their names
+(`filter(`, `.map {`), because the call is the structure. Every run of K
+normalized tokens is a fingerprint, and two units score
+
+    score = shared fingerprints / all fingerprints seen in either unit
+
+Pairs at or above --threshold (default 0.8, the ub-mode rule) are reported.
+
+Exit codes: 0 no duplicate pair, 1 at least one, 2 usage error.
+"""
+import argparse
+import json
+import re
+import sys
+from dataclasses import dataclass, field
+from itertools import combinations
+from pathlib import Path
+
+SKIPPED_DIRS = {"build", ".gradle", ".git", ".idea", "node_modules", "generated"}
+TEST_DIR = re.compile(r"^(test|tests|androidTest|androidUnitTest|androidInstrumentedTest|\w+Test)$")
+
+KEYWORDS = set("""as break class continue do else false for fun if in interface is null object
+package return super this throw true try typealias val var when while by catch constructor
+finally get import init set where private protected public internal override open abstract
+final data sealed enum inner companion lateinit suspend inline value operator infix vararg it""".split())
+
+TOKEN = re.compile(r"""
+    (?P<nl>\n)
+  | (?P<ws>[ \t\r\f]+)
+  | (?P<line_comment>//[^\n]*)
+  | (?P<block_comment>/\*)
+  | (?P<raw_string>\"\"\"(?:.|\n)*?\"\"\"\"*)
+  | (?P<string>"(?:\\.|\$\{[^}]*\}|[^"\\\n])*")
+  | (?P<char>'(?:\\.|[^'\\])+')
+  | (?P<number>0[xX][0-9a-fA-F_]+[uUL]*|0[bB][01_]+[uUL]*|(?:\d[\d_]*)?\.?\d[\d_]*(?:[eE][+-]?\d+)?[fFdDuUL]*)
+  | (?P<ident>`[^`]+`|[A-Za-z_][A-Za-z0-9_]*)
+  | (?P<op>\?\.|\?:|::|->|===|!==|==|!=|<=|>=|&&|\|\||\+\+|--|\+=|-=|\*=|/=|%=|\.\.<|\.\.|!!|[{}()\[\].,;:=<>+\-*/%!?&|@\#$^~])
+""", re.VERBOSE)
+
+
+@dataclass
+class Unit:
+    function: str
+    path: str
+    line: int
+    lines: int
+    tokens: list = field(repr=False)
+    span: tuple = field(repr=False)
+    prints: frozenset = field(default=frozenset(), repr=False)
+
+
+def skip_block_comment(source, pos):
+    depth, pos = 1, pos + 2
+    while depth and pos < len(source):
+        if source.startswith("/*", pos):
+            depth, pos = depth + 1, pos + 2
+        elif source.startswith("*/", pos):
+            depth, pos = depth - 1, pos + 2
+        else:
+            pos += 1
+    return pos
+
+
+def tokenize(source):
+    """Yield (kind, text, line). Comments and whitespace are dropped, newlines kept."""
+    pos, line = 0, 1
+    while pos < len(source):
+        match = TOKEN.match(source, pos)
+        if not match:
+            pos += 1
+            continue
+        kind, text = match.lastgroup, match.group()
+        if kind == "block_comment":
+            end = skip_block_comment(source, pos)
+            line += source.count("\n", pos, end)
+            pos = end
+            continue
+        if kind not in ("ws", "line_comment"):
+            yield kind, text, line
+        line += text.count("\n")
+        pos = match.end()
+
+
+def normalize(tokens, i):
+    kind, text, _ = tokens[i]
+    if kind in ("string", "raw_string"):
+        return "STR"
+    if kind == "char":
+        return "CHAR"
+    if kind == "number":
+        return "NUM"
+    if kind == "ident" and text not in KEYWORDS:
+        following = next((t for t in tokens[i + 1:] if t[0] != "nl"), ("", "", 0))
+        return text if following[1] in ("(", "{") else "ID"
+    return text
+
+
+def matching(tokens, i, opener, closer):
+    depth = 0
+    for j in range(i, len(tokens)):
+        depth += (tokens[j][1] == opener) - (tokens[j][1] == closer)
+        if depth == 0:
+            return j
+    return len(tokens) - 1
+
+
+def body_end(tokens, i):
+    """Index of the last token of the body starting at tokens[i] ('{' or '=')."""
+    if tokens[i][1] == "{":
+        return matching(tokens, i, "{", "}")
+    depth = 0
+    for j in range(i + 1, len(tokens)):
+        text = tokens[j][1]
+        depth += (text in "([{") - (text in ")]}")
+        if depth < 0 or (depth == 0 and text in (";", "fun", "val", "var", "class", "object") and j > i + 1):
+            return j - 1
+        if depth == 0 and tokens[j][0] == "nl":
+            nxt = next((t for t in tokens[j:] if t[0] != "nl"), ("", "", 0))
+            if nxt[1] not in (".", "?.", "?:", "&&", "||", "+", "-", "*", "/"):
+                return j - 1
+    return len(tokens) - 1
+
+
+def signature_end(tokens, i):
+    """From the token after `fun`, find the '{' or '=' opening the body, or None."""
+    depth = 0
+    for j in range(i, len(tokens)):
+        text = tokens[j][1]
+        if text in "(<":
+            depth += 1
+        elif text in ")>":
+            depth -= 1
+        elif depth == 0 and text in ("{", "="):
+            return j
+        elif depth == 0 and text in ("}", "fun", "class", "val", "var"):
+            return None
+    return None
+
+
+def function_name(tokens, i):
+    """Name after `fun`, skipping type parameters and receiver (`fun <T> Foo.bar`)."""
+    j = i + 1
+    if j < len(tokens) and tokens[j][1] == "<":
+        j = matching(tokens, j, "<", ">") + 1
+    name = None
+    while j < len(tokens) and tokens[j][1] != "(":
+        if tokens[j][0] == "ident":
+            name = tokens[j][1]
+        j += 1
+    return name or "<anonymous>"
+
+
+def owners(tokens):
+    """Map token index of each '{' opening a class/object body to its name."""
+    found, pending = {}, None
+    for i, (kind, text, _) in enumerate(tokens):
+        if text in ("class", "object", "interface") and i + 1 < len(tokens) and tokens[i + 1][0] == "ident":
+            pending = tokens[i + 1][1]
+        elif text == "{" and pending:
+            found[i] = pending
+            pending = None
+        elif text == "fun":
+            pending = None
+    return found
+
+
+def units_of(path, source, args):
+    tokens = list(tokenize(source))
+    classes = owners(tokens)
+    stack = []  # (closing index, class name)
+    for i, (_, text, line) in enumerate(tokens):
+        while stack and i > stack[-1][0]:
+            stack.pop()
+        if i in classes:
+            stack.append((matching(tokens, i, "{", "}"), classes[i]))
+        if text != "fun":
+            continue
+        start = signature_end(tokens, i + 1)
+        if start is None:
+            continue
+        end = body_end(tokens, start)
+        body = [t for t in range(start, end + 1) if tokens[t][0] != "nl"]
+        last_line = tokens[end][2]
+        if last_line - line + 1 < args.min_lines or len(body) < args.k:
+            continue
+        name = ".".join([c for _, c in stack] + [function_name(tokens, i)])
+        normal = [normalize(tokens, t) for t in body]
+        prints = frozenset(tuple(normal[n:n + args.k]) for n in range(len(normal) - args.k + 1))
+        yield Unit(name, str(path), line, last_line - line + 1, normal, (start, end), prints)
+
+
+def sources(roots, include_tests):
+    for root in roots:
+        root = Path(root)
+        candidates = [root] if root.is_file() else sorted(root.rglob("*.kt"))
+        for path in candidates:
+            parts = path.relative_to(root).parts[:-1] if root.is_dir() else ()
+            if any(p in SKIPPED_DIRS for p in parts):
+                continue
+            if not include_tests and any(TEST_DIR.match(p) for p in parts):
+                continue
+            yield path
+
+
+def jaccard(a, b):
+    union = len(a | b)
+    return round(len(a & b) / union, 3) if union else 0.0
+
+
+def nested(a, b):
+    return a.path == b.path and (a.span[0] <= b.span[0] <= b.span[1] <= a.span[1]
+                                 or b.span[0] <= a.span[0] <= a.span[1] <= b.span[1])
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("paths", nargs="*", default=["."], help="files or directories (default .)")
+    parser.add_argument("--threshold", type=float, default=0.8)
+    parser.add_argument("--min-lines", type=int, default=4, help="ignore shorter functions (default 4)")
+    parser.add_argument("-k", type=int, default=5, help="fingerprint length in tokens (default 5)")
+    parser.add_argument("--include-tests", action="store_true", help="also scan test source sets")
+    parser.add_argument("--json", action="store_true")
+    return parser.parse_args(argv)
+
+
+def main(argv):
+    args = parse_args(argv)
+    missing = [p for p in args.paths if not Path(p).exists()]
+    if missing:
+        print(f"dry: path not found: {', '.join(missing)}", file=sys.stderr)
+        return 2
+    units = [u for path in sources(args.paths, args.include_tests)
+             for u in units_of(path, path.read_text(encoding="utf-8", errors="replace"), args)]
+    found = sorted(((jaccard(a.prints, b.prints), a, b) for a, b in combinations(units, 2)
+                    if not nested(a, b)), key=lambda p: (-p[0], p[1].path, p[1].line))
+    found = [p for p in found if p[0] >= args.threshold]
+    if args.json:
+        view = lambda u: {"function": u.function, "path": u.path, "line": u.line, "lines": u.lines}
+        print(json.dumps({"threshold": args.threshold, "units": len(units),
+                          "pairs": [{"score": s, "a": view(a), "b": view(b)} for s, a, b in found]}, indent=2))
+    else:
+        for score, a, b in found:
+            print(f"{score:5.2f}  {a.function} ({a.path}:{a.line}, {a.lines} lines)\n"
+                  f"       {b.function} ({b.path}:{b.line}, {b.lines} lines)")
+        print(f"dry: {'FAIL' if found else 'OK'} - {len(found)} pair(s) at similarity >= "
+              f"{args.threshold:g} among {len(units)} functions")
+    return 1 if found else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
