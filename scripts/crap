@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""CRAP gate for Kotlin/JVM/Android, fed by a Kover (or JaCoCo) XML report.
+
+    CRAP = CC^2 * (1 - coverage)^3 + CC
+
+CC comes from the report's COMPLEXITY counter (bytecode, JaCoCo-style) or,
+with --complexity detekt, from Detekt's CyclomaticComplexMethod findings
+(source-level). Coverage is the method's LINE (default), BRANCH or
+INSTRUCTION ratio.
+
+Exit codes: 0 every function is under the threshold, 1 at least one is not,
+2 usage error (missing or unreadable report).
+"""
+import argparse
+import json
+import re
+import sys
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, asdict
+from pathlib import Path
+
+# Bytecode the compiler writes on our behalf; scoring it would punish code nobody wrote.
+GENERATED = [
+    r"\$default$",        # default-argument bridge
+    r"^access\$",         # synthetic accessor
+    r"^<clinit>$",        # static initializer
+    r"^\$values$",        # enum values() helper
+    r"\$\$forInline$",    # inline function copy
+    r"^getEntries$",      # enum entries
+]
+
+DETEKT_MESSAGE = re.compile(r"The function (\S+) appears to be too complex.*?\(complexity: (\d+)\)")
+
+
+@dataclass
+class Function:
+    function: str
+    source: str
+    line: int
+    complexity: int
+    bytecode_complexity: int
+    detekt_complexity: object
+    coverage: float
+    crap: float
+
+
+def crap(complexity, coverage):
+    return round(complexity ** 2 * (1 - coverage) ** 3 + complexity, 2)
+
+
+def counters(method):
+    return {c.get("type"): (int(c.get("missed")), int(c.get("covered")))
+            for c in method.findall("counter")}
+
+
+def ratio(pair):
+    missed, covered = pair
+    total = missed + covered
+    return covered / total if total else 1.0
+
+
+def coverage_of(found, kind):
+    wanted = {"line": "LINE", "branch": "BRANCH", "instruction": "INSTRUCTION"}[kind]
+    pair = found.get(wanted) or found.get("LINE") or found.get("INSTRUCTION") or (0, 0)
+    return ratio(pair)
+
+
+def bytecode_complexity(found):
+    if "COMPLEXITY" in found:
+        return sum(found["COMPLEXITY"])
+    # Kover's own engine may omit COMPLEXITY: two branches per decision.
+    return sum(found.get("BRANCH", (0, 0))) // 2 + 1
+
+
+def base_name(method_name):
+    """`render$lambda$0` -> `render`, `speed-Xyz12` (mangled) -> `speed`."""
+    return re.split(r"[$-]", method_name, maxsplit=1)[0] or method_name
+
+
+def read_detekt(paths):
+    found = {}
+    for path in paths:
+        for file in load(path).iter("file"):
+            source = Path(file.get("name", "")).name
+            for error in file.iter("error"):
+                if error.get("source", "").endswith("CyclomaticComplexMethod"):
+                    match = DETEKT_MESSAGE.search(error.get("message", ""))
+                    if match:
+                        found[(source, match.group(1))] = int(match.group(2))
+    return found
+
+
+def load(path):
+    try:
+        return ET.parse(path).getroot()
+    except (OSError, ET.ParseError) as error:
+        raise SystemExit(f"crap: cannot read {path}: {error}") from error
+
+
+def read_report(path, args, detekt, skip):
+    for cls in load(path).iter("class"):
+        owner = cls.get("name", "").replace("/", ".")
+        source = cls.get("sourcefilename", "")
+        for method in cls.iter("method"):
+            name = method.get("name", "")
+            if name == "<init>" and not args.include_constructors or skip(name):
+                continue
+            yield score(f"{owner}.{name}", source, method, args, detekt)
+
+
+def score(qualified, source, method, args, detekt):
+    found = counters(method)
+    bytecode = bytecode_complexity(found)
+    from_detekt = detekt.get((source, base_name(qualified.rsplit(".", 1)[1])))
+    complexity = from_detekt if args.complexity == "detekt" and from_detekt else bytecode
+    coverage = coverage_of(found, args.coverage)
+    return Function(qualified, source, int(method.get("line") or 0), complexity,
+                    bytecode, from_detekt, round(coverage, 4), crap(complexity, coverage))
+
+
+def skipper(args):
+    compiled = [] if args.include_generated else [re.compile(p) for p in GENERATED]
+    return lambda name: any(p.search(name) for p in compiled)
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("reports", nargs="+", help="Kover/JaCoCo XML report(s)")
+    parser.add_argument("--threshold", type=float, default=10, help="fail on CRAP >= threshold (default 10)")
+    parser.add_argument("--coverage", choices=["line", "branch", "instruction"], default="line")
+    parser.add_argument("--detekt", action="append", default=[], metavar="XML",
+                        help="Detekt checkstyle XML with CyclomaticComplexMethod findings")
+    parser.add_argument("--complexity", choices=["bytecode", "detekt"], default="bytecode",
+                        help="source of CC; detekt falls back to bytecode for unmatched functions")
+    parser.add_argument("--exclude", action="append", default=[], metavar="REGEX",
+                        help="skip methods whose qualified name matches (repeatable)")
+    parser.add_argument("--include-generated", action="store_true", help="also score compiler bridges")
+    parser.add_argument("--include-constructors", action="store_true")
+    parser.add_argument("--all", action="store_true", help="list every function, not only offenders")
+    parser.add_argument("--json", action="store_true")
+    return parser.parse_args(argv)
+
+
+def collect(args):
+    missing = [r for r in args.reports + args.detekt if not Path(r).is_file()]
+    if missing:
+        raise SystemExit(f"crap: report not found: {', '.join(missing)}")
+    detekt = read_detekt(args.detekt)
+    skip = skipper(args)
+    qualified_skip = [re.compile(p) for p in args.exclude]
+    functions = [f for report in args.reports for f in read_report(report, args, detekt, skip)
+                 if not any(p.search(f.function) for p in qualified_skip)]
+    return sorted(functions, key=lambda f: (-f.crap, f.function))
+
+
+def render_text(functions, offenders, args):
+    shown = functions if args.all else offenders
+    lines = [f"{'CRAP':>7} {'CC':>4} {'detekt':>6} {'cov':>5}  function"] if shown else []
+    for f in shown:
+        detekt = "-" if f.detekt_complexity is None else str(f.detekt_complexity)
+        lines.append(f"{f.crap:7.1f} {f.complexity:4d} {detekt:>6} {f.coverage:5.0%}  {f.function}  ({f.source}:{f.line})")
+    verdict = "FAIL" if offenders else "OK"
+    lines.append(f"crap: {verdict} - {len(offenders)} of {len(functions)} functions at CRAP >= {args.threshold:g}")
+    return "\n".join(lines)
+
+
+def main(argv):
+    try:
+        args = parse_args(argv)
+        functions = collect(args)
+    except SystemExit as stop:
+        if isinstance(stop.code, str):
+            print(stop.code, file=sys.stderr)
+            return 2
+        return 2 if stop.code else 0
+    offenders = [f for f in functions if f.crap >= args.threshold]
+    if args.json:
+        print(json.dumps({"threshold": args.threshold, "offenders": len(offenders),
+                          "functions": [asdict(f) for f in functions]}, indent=2))
+    else:
+        print(render_text(functions, offenders, args))
+    return 1 if offenders else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
