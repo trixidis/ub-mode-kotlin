@@ -1,0 +1,7 @@
+# Compose conventions that Detekt's defaults would flag in the humble UI layer.
+naming:
+  FunctionNaming:
+    ignoreAnnotated: ['Composable']
+style:
+  UnusedPrivateMember:
+    ignoreAnnotated: ['Preview']
