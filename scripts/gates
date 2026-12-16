@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# ub-mode-kotlin "Then Make it Right" gates, in one deterministic run.
+#
+#   scripts/gates           all gates, mutation testing included (CI, before a commit)
+#   scripts/gates --fast    everything but mutation testing (agent hook after an edit)
+#
+# Run from the Gradle root of the project. Configuration (environment):
+#   UB_MODULE        Gradle path of the module to check   (default: root project, e.g. :shared)
+#   UB_VARIANT       Android build variant, capitalized   (default: none = JVM; e.g. Debug)
+#   UB_SRC           sources for scripts/dry              (default: <module>/src)
+#   UB_GRADLE        Gradle command                       (default: ./gradlew, else gradle)
+#   UB_GRADLE_ARGS   extra Gradle arguments               (e.g. --offline -I mirror.gradle.kts)
+#   UB_CRAP_ARGS / UB_DRY_ARGS / UB_MUTANTS_ARGS   extra arguments for each script
+#
+# Exit 0 when every gate passes, 1 when at least one fails. Each failing gate
+# prints what to fix; the run goes on so the whole picture comes back at once.
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FAST=false
+[[ "${1:-}" == "--fast" ]] && FAST=true
+
+MODULE="${UB_MODULE:-}"
+VARIANT="${UB_VARIANT:-}"
+DIR="${MODULE#:}"; DIR="${DIR//://}"; DIR="${DIR:-.}"
+SRC="${UB_SRC:-$DIR/src}"
+GRADLE="${UB_GRADLE:-$([[ -x ./gradlew ]] && echo ./gradlew || echo gradle)}"
+read -r -a GRADLE_ARGS <<< "${UB_GRADLE_ARGS:-}"
+read -r -a CRAP_ARGS <<< "${UB_CRAP_ARGS:-}"
+read -r -a DRY_ARGS <<< "${UB_DRY_ARGS:-}"
+read -r -a MUTANTS_ARGS <<< "${UB_MUTANTS_ARGS:-}"
+variant_lower="$(tr '[:upper:]' '[:lower:]' <<< "${VARIANT:0:1}")${VARIANT:1}"
+
+failed=()
+gate() {  # gate <name> <command...>
+  local name="$1"; shift
+  echo "::group::ub-gate $name" >&2
+  if "$@"; then echo "ub-gate $name: OK" >&2; else failed+=("$name"); echo "ub-gate $name: FAIL" >&2; fi
+  echo "::endgroup::" >&2
+}
+passed() { [[ ! " ${failed[*]} " =~ " $1 " ]]; }
+task() { echo "$MODULE:$1"; }
+run_gradle() { "$GRADLE" --console=plain -q "${GRADLE_ARGS[@]}" "$@"; }
+first_file() { for f in "$@"; do [[ -f "$f" ]] && { echo "$f"; return 0; }; done; echo "$1"; }
+
+gate detekt run_gradle "$(task detekt)"
+
+# Tests run here; the coverage report only means something if they pass.
+gate tests+kover run_gradle "$(task "koverXmlReport$VARIANT")"
+if passed tests+kover; then
+  KOVER_XML="$(first_file "$DIR/build/reports/kover/report$VARIANT.xml" "$DIR/build/reports/kover/report.xml")"
+  gate crap python3 "$HERE/crap" "${CRAP_ARGS[@]}" "$KOVER_XML"
+fi
+
+gate cpd run_gradle "$(task cpdCheck)"
+gate dry python3 "$HERE/dry" "${DRY_ARGS[@]}" "$SRC"
+
+if ! $FAST; then
+  gate pitest run_gradle "$(task "pitest$VARIANT")"
+  if passed pitest; then
+    PIT_XML="$(first_file "$DIR/build/reports/pitest/$variant_lower/mutations.xml" "$DIR/build/reports/pitest/mutations.xml")"
+    gate mutants python3 "$HERE/mutants" "${MUTANTS_ARGS[@]}" "$PIT_XML"
+  fi
+fi
+
+if (( ${#failed[@]} )); then
+  echo "ub-gates: FAIL (${failed[*]})" >&2
+  exit 1
+fi
+echo "ub-gates: OK" >&2
