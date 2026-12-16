@@ -1,0 +1,1 @@
+A covered function whose test never checks the false case: the mutants returning true survive.
