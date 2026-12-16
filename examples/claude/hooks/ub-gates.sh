@@ -12,7 +12,8 @@
 # A Stop block is retried at most UB_STOP_RETRIES times per session (default 3),
 # so a gate Claude cannot satisfy hands control back to you instead of looping.
 #
-# Environment: UB_MODE_HOME (default $CLAUDE_PROJECT_DIR/tools/ub-mode-kotlin),
+# Environment: UB_MODE_HOME (default $CLAUDE_PROJECT_DIR/tools/ub-mode-kotlin; a relative
+# path is taken from the project directory, since settings.json "env" is not expanded),
 # and the UB_* variables of scripts/gates (UB_MODULE, UB_VARIANT, ...),
 # e.g. in .claude/settings.json "env": {"UB_MODULE": ":shared", "UB_VARIANT": "Debug"}.
 set -uo pipefail
@@ -28,7 +29,9 @@ print(value if isinstance(value, (str, int)) else "")' "$1" <<< "$INPUT" 2>/dev/
 }
 EVENT="$(field hook_event_name)"
 PROJECT="${CLAUDE_PROJECT_DIR:-$(pwd)}"
-GATES="${UB_MODE_HOME:-$PROJECT/tools/ub-mode-kotlin}/scripts/gates"
+HOME_DIR="${UB_MODE_HOME:-tools/ub-mode-kotlin}"
+[[ "$HOME_DIR" == /* ]] || HOME_DIR="$PROJECT/$HOME_DIR"
+GATES="$HOME_DIR/scripts/gates"
 cd "$PROJECT" || exit 0
 
 case "$EVENT" in
