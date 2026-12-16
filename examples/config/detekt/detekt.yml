@@ -1,0 +1,30 @@
+# ub-mode-kotlin: Detekt overrides on top of the default config
+# (buildUponDefaultConfig = true). Only the rules that back the
+# "Make it Right" gates are tightened here; everything else keeps
+# Detekt's defaults.
+complexity:
+  CyclomaticComplexMethod:
+    active: true
+    # CRAP < 10 with full coverage only needs CC < 10. Above that, no amount
+    # of testing saves the function: it has to be split.
+    threshold: 10
+    ignoreSingleWhenExpression: false
+    ignoreSimpleWhenEntries: false
+    ignoreNestingFunctions: false
+  LongMethod:
+    active: true
+    threshold: 40
+  NestedBlockDepth:
+    active: true
+    threshold: 3
+  LargeClass:
+    active: true
+
+style:
+  # "Delete dead code": Detekt catches the cheap cases before Pitest runs.
+  UnusedPrivateMember:
+    active: true
+  UnusedPrivateProperty:
+    active: true
+  UnusedParameter:
+    active: true

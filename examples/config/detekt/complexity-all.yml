@@ -1,0 +1,11 @@
+# Measurement profile, not a gate: report the source-level cyclomatic
+# complexity of EVERY function so scripts/crap can put it next to the
+# bytecode complexity from Kover (scripts/crap --detekt <xml>).
+# Run with: ./gradlew detektComplexity  (see examples/*/build.gradle.kts)
+complexity:
+  CyclomaticComplexMethod:
+    active: true
+    threshold: 1
+    ignoreSingleWhenExpression: false
+    ignoreSimpleWhenEntries: false
+    ignoreNestingFunctions: false

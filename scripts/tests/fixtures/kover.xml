@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<report name="fixture">
+  <package name="com/acme/bike">
+    <class name="com/acme/bike/Mileage" sourcefilename="Mileage.kt">
+      <method name="next" desc="(I)I" line="10">
+        <counter type="INSTRUCTION" missed="0" covered="12"/>
+        <counter type="BRANCH" missed="0" covered="2"/>
+        <counter type="LINE" missed="0" covered="4"/>
+        <counter type="COMPLEXITY" missed="0" covered="2"/>
+        <counter type="METHOD" missed="0" covered="1"/>
+      </method>
+      <method name="classify" desc="(I)Ljava/lang/String;" line="20">
+        <counter type="INSTRUCTION" missed="40" covered="0"/>
+        <counter type="BRANCH" missed="8" covered="0"/>
+        <counter type="LINE" missed="10" covered="0"/>
+        <counter type="COMPLEXITY" missed="5" covered="0"/>
+        <counter type="METHOD" missed="1" covered="0"/>
+      </method>
+      <method name="half" desc="(I)I" line="40">
+        <counter type="INSTRUCTION" missed="10" covered="10"/>
+        <counter type="BRANCH" missed="2" covered="2"/>
+        <counter type="LINE" missed="3" covered="1"/>
+        <counter type="COMPLEXITY" missed="1" covered="2"/>
+        <counter type="METHOD" missed="0" covered="1"/>
+      </method>
+      <method name="classify$default" desc="(ILjava/lang/String;)V" line="20">
+        <counter type="LINE" missed="1" covered="0"/>
+        <counter type="COMPLEXITY" missed="9" covered="0"/>
+      </method>
+      <method name="render$lambda$0" desc="()V" line="50">
+        <counter type="LINE" missed="1" covered="0"/>
+        <counter type="COMPLEXITY" missed="9" covered="0"/>
+      </method>
+    </class>
+    <class name="com/acme/bike/Kover" sourcefilename="Kover.kt">
+      <method name="noComplexityCounter" desc="()V">
+        <counter type="INSTRUCTION" missed="20" covered="0"/>
+        <counter type="BRANCH" missed="6" covered="0"/>
+        <counter type="LINE" missed="5" covered="0"/>
+        <counter type="METHOD" missed="1" covered="0"/>
+      </method>
+    </class>
+  </package>
+</report>
