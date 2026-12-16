@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Mutation gate for Kotlin/JVM/Android, fed by Pitest's mutations.xml.
+
+Lists the work ub-mode asks for after a Pitest run:
+  NO_COVERAGE  -> cover the uncovered (or delete it: it may be dead code)
+  SURVIVED     -> kill the survivor with a test that observes the behaviour
+
+Exit codes: 0 nothing left to do, 1 survivors or uncovered mutants remain,
+2 usage error (missing or unreadable report).
+"""
+import argparse
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+DETECTED = {"KILLED", "TIMED_OUT", "MEMORY_ERROR", "RUN_ERROR"}
+IGNORED = {"NON_VIABLE", "STARTED", "NOT_STARTED"}
+
+
+def text(node, tag):
+    found = node.find(tag)
+    return (found.text or "").strip() if found is not None else ""
+
+
+def read(path):
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError) as error:
+        raise SystemExit(f"mutants: cannot read {path}: {error}") from error
+    for node in root.iter("mutation"):
+        yield {
+            "status": node.get("status", ""),
+            "function": f"{text(node, 'mutatedClass')}.{text(node, 'mutatedMethod')}",
+            "where": f"{text(node, 'sourceFile')}:{text(node, 'lineNumber')}",
+            "what": text(node, "description") or text(node, "mutator").rsplit(".", 1)[-1],
+        }
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("reports", nargs="+", help="Pitest mutations.xml file(s)")
+    parser.add_argument("--allow-uncovered", action="store_true",
+                        help="do not fail on NO_COVERAGE (survivors still fail)")
+    parser.add_argument("--only", action="append", default=[], metavar="PREFIX",
+                        help="restrict to functions whose Class.method starts with PREFIX (repeatable)")
+    return parser.parse_args(argv)
+
+
+def main(argv):
+    args = parse_args(argv)
+    try:
+        mutants = [m for report in args.reports for m in read(report)
+                   if m["status"] not in IGNORED
+                   and (not args.only or any(m["function"].startswith(p) for p in args.only))]
+    except SystemExit as stop:
+        print(stop.code, file=sys.stderr)
+        return 2
+    killed = sum(m["status"] in DETECTED for m in mutants)
+    failing = {"SURVIVED"} | (set() if args.allow_uncovered else {"NO_COVERAGE"})
+    todo = sorted((m for m in mutants if m["status"] in failing),
+                  key=lambda m: (m["status"], m["where"]))
+    for m in todo:
+        print(f"{m['status']:<12} {m['where']:<32} {m['what']}  [{m['function']}]")
+    print(f"mutants: {'FAIL' if todo else 'OK'} - killed {killed} of {len(mutants)}, "
+          f"{len(todo)} left to cover or kill")
+    return 1 if todo else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
