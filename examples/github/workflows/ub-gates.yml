@@ -1,0 +1,67 @@
+# Copy to .github/workflows/ub-gates.yml in your Android / KMP project, then make
+# the "ub-gates" check required (Settings > Branches > branch protection, or a
+# ruleset): a pull request whose gates fail cannot be merged.
+name: ub-gates
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ub-gates-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  UB_MODULE: ":shared"      # Gradle module to gate
+  UB_VARIANT: "Debug"       # Android variant; "" for a pure JVM module
+  # Where the ub-mode-kotlin scripts live in your repository (vendored copy).
+  UB_MODE_HOME: tools/ub-mode-kotlin
+
+jobs:
+  ub-gates:
+    name: ub-gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      # Only when compileSdk is newer than the runner image's SDK platforms.
+      # - run: (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" > /dev/null
+
+      - name: Gates (detekt, tests + Kover, crap, cpd, dry, pitest, mutants)
+        run: |
+          "$UB_MODE_HOME/scripts/gates" 2>&1 | tee ub-gates.log
+          exit "${PIPESTATUS[0]}"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '### ub-gates'
+            echo '```'
+            grep -E '^(ub-gate|ub-gates|crap|dry|mutants):' ub-gates.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ub-gates-reports
+          retention-days: 7
+          path: |
+            ub-gates.log
+            **/build/reports/kover/
+            **/build/reports/detekt/
+            **/build/reports/cpd/
+            **/build/reports/pitest/
