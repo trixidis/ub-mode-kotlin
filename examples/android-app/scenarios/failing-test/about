@@ -1,0 +1,1 @@
+A red test: tests+kover fails, crap is skipped (stale report), Pitest refuses a red baseline.

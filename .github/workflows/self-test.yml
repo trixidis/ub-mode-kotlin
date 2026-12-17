@@ -36,3 +36,36 @@ jobs:
       - name: All gates on the sample
         working-directory: examples/jvm-sample
         run: ../../scripts/gates
+
+  android-app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      UB_MODULE: ":app"
+      UB_VARIANT: "Debug"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+      # The runner image may not ship platform 37 (compileSdk) yet.
+      - name: Android SDK platform 37
+        run: (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" > /dev/null
+      - name: Build the app
+        working-directory: examples/android-app
+        run: ./gradlew :app:assembleDebug
+      - name: All gates on the app
+        working-directory: examples/android-app
+        run: ../../scripts/gates
+      - name: Every scenario breaks exactly its gates
+        working-directory: examples/android-app
+        run: scenarios/run --no-baseline
+      - name: Scenario logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-app-scenarios
+          path: examples/android-app/build/scenarios/
+          retention-days: 7

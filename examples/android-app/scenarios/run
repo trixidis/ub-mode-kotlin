@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Break each gate on purpose and check that exactly the expected gates fail.
+#
+#   scenarios/run                 baseline (must be green) + every scenario
+#   scenarios/run dry-renamed-copy mutant-survivor    only these (baseline included)
+#   scenarios/run --no-baseline crap-complex-untested
+#
+# A scenario is a directory scenarios/<name>/ holding:
+#   about    one line: what the scenario shows
+#   expect   the gates that must fail, space-separated (empty = all green)
+#   app/...  files dropped into the app at the same path for the run, then removed
+#
+# Logs: build/scenarios/<name>.log. Exit 0 when every scenario matched.
+set -uo pipefail
+
+APP="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+HERE="$APP/scenarios"
+GATES="${UB_MODE_HOME:-$APP/../..}/scripts/gates"
+export UB_MODULE="${UB_MODULE:-:app}" UB_VARIANT="${UB_VARIANT:-Debug}"
+LOGS="$APP/build/scenarios"
+mkdir -p "$LOGS"
+
+baseline=true
+[[ "${1:-}" == "--no-baseline" ]] && { baseline=false; shift; }
+if (( $# )); then names=("$@"); else
+  names=(); for d in "$HERE"/*/; do [[ -f "$d/expect" ]] && names+=("$(basename "$d")"); done
+fi
+
+placed=()
+cleanup() { for f in "${placed[@]}"; do rm -f "$APP/$f"; done; placed=(); }
+trap cleanup EXIT
+
+normalize() { tr ' ' '\n' | grep -v '^$' | sort | tr '\n' ' ' | sed 's/ $//'; }
+
+# check <name> <expected gates> : run the gates, compare the failed set.
+results=(); mismatches=0
+check() {
+  local name="$1" expected log failed
+  expected="$(normalize <<< "$2")"
+  log="$LOGS/$name.log"
+  (cd "$APP" && "$GATES") > "$log" 2>&1
+  failed="$(sed -n 's/^ub-gates: FAIL (\(.*\))$/\1/p' "$log" | normalize)"
+  if [[ "$failed" == "$expected" ]]; then
+    results+=("PASS  $name  failed: [${failed}]")
+  else
+    results+=("FAIL  $name  expected: [${expected}]  got: [${failed}]  (see $log)")
+    mismatches=$((mismatches + 1))
+  fi
+  echo "${results[-1]}" >&2
+}
+
+if $baseline; then check baseline ""; fi
+
+for name in "${names[@]}"; do
+  dir="$HERE/$name"
+  [[ -f "$dir/expect" ]] || { echo "scenarios: unknown scenario '$name'" >&2; exit 2; }
+  while IFS= read -r file; do
+    if [[ -e "$APP/$file" ]]; then
+      echo "scenarios: $name would overwrite $file; refusing" >&2; cleanup; exit 2
+    fi
+    mkdir -p "$(dirname "$APP/$file")"
+    cp "$dir/$file" "$APP/$file"
+    placed+=("$file")
+  done < <(cd "$dir" && find . -type f ! -name expect ! -name about | sed 's|^\./||' | sort)
+  echo "--- $name: $(cat "$dir/about")" >&2
+  check "$name" "$(cat "$dir/expect")"
+  cleanup
+done
+
+echo >&2
+printf '%s\n' "${results[@]}"
+if (( mismatches )); then echo "scenarios: FAIL - $mismatches mismatch(es)"; exit 1; fi
+echo "scenarios: OK - ${#results[@]} run(s) matched"
