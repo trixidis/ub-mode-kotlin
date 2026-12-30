@@ -97,6 +97,8 @@ Every time you are asked to make a change follow:
 * Reproduce it.
 * Fix the cause.
 * A guard that only hides the crash is not a fix.
+* Leave an executable proof that the defect cannot come back, the cheapest that works: a type the compiler checks, else a regression test, else an architecture test, else a forbidden pattern.
+* Record it in `config/guards/<name>/guard.json` (`scripts/guards --help`). See it fail on the old code and pass on the fix.
 
 ## Sequence work into verifiable units
 
@@ -115,7 +117,8 @@ Every time you are asked to make a change follow:
 * Set `UB_MODULE` (e.g. `:shared`) and, for Android, `UB_VARIANT` (e.g. `Debug`).
 * `scripts/gates --fast` skips mutation testing: run it after each unit of work.
 * Run the full `scripts/gates` before every commit.
-* A failing gate is fixed in the code, never in the gate's configuration.
+* `scripts/gates --diff` judges only the code you changed.
+* A failing gate is fixed in the code, never in the gate's configuration. A rule that seems wrong is a question for the user.
 
 ## Crapper
 
