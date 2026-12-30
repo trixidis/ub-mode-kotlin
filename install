@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Install ub-mode-kotlin in a Gradle project, for local use with Claude Code.
+#
+#   ./install <project> [--module :app] [--variant Debug]
+#
+# --module and --variant are UB_MODULE and UB_VARIANT of scripts/gates; leave both out for
+# a single-module JVM project. Copies the scripts, the skill, the hook and the
+# Detekt configuration, and registers the hook in .claude/settings.json next to
+# what is already there. Running it again updates the copies. An existing Detekt
+# configuration is kept.
+set -euo pipefail
+
+usage() { sed -n '3,/^$/s/^# *//p' "$0" >&2; exit 2; }
+fail() { echo "install: $1" >&2; exit 1; }
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT="" MODULE="" VARIANT=""
+while (( $# )); do
+  case "$1" in
+    --module|--variant)
+      (( $# > 1 )) || usage
+      if [[ "$1" == --module ]]; then MODULE="$2"; else VARIANT="$2"; fi
+      shift 2 ;;
+    -*) usage ;;
+    *) [[ -z "$PROJECT" ]] || usage; PROJECT="$1"; shift ;;
+  esac
+done
+[[ -n "$PROJECT" ]] || usage
+[[ -d "$PROJECT" ]] || fail "$PROJECT is not a directory"
+cd "$PROJECT"
+[[ -f settings.gradle.kts || -f settings.gradle ]] || fail "$PROJECT is not a Gradle root (no settings.gradle[.kts])"
+[[ -z "$MODULE" || "$MODULE" == :* ]] || MODULE=":$MODULE"
+DIR="${MODULE#:}"; DIR="${DIR//://}"
+[[ -d "./$DIR" ]] || fail "module $MODULE: no directory $DIR"
+python3 -c '' || fail "python3 does not run"
+
+# Settings first: a settings.json that cannot be read stops the installation before any copy.
+mkdir -p .claude
+python3 - "$HERE/examples/claude/settings.json" .claude/settings.json "$MODULE" "$VARIANT" <<'PY'
+import json, sys
+from pathlib import Path
+
+template, target, module, variant = sys.argv[1:]
+target = Path(target)
+try:
+    settings = json.loads(target.read_text(encoding="utf-8")) if target.exists() else {}
+except ValueError as error:
+    sys.exit(f"install: {target} is not valid JSON, nothing installed: {error}")
+settings.setdefault("env", {}).update({"UB_MODULE": module, "UB_VARIANT": variant})
+hooks = settings.setdefault("hooks", {})
+for event, entries in json.loads(Path(template).read_text(encoding="utf-8"))["hooks"].items():
+    others = [e for e in hooks.get(event, []) if "ub-gates.sh" not in json.dumps(e)]
+    hooks[event] = others + entries
+target.write_text(json.dumps(settings, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+PY
+
+TOOLS=tools/ub-mode-kotlin
+mkdir -p "$TOOLS/scripts" .claude/hooks .claude/skills/ub-mode-kotlin config/detekt
+for script in crap dry mutants findings guards gates changes touched.py; do
+  cp "$HERE/scripts/$script" "$TOOLS/scripts/$script"
+  chmod +x "$TOOLS/scripts/$script"
+done
+cp "$HERE/examples/claude/hooks/ub-gates.sh" .claude/hooks/ub-gates.sh
+chmod +x .claude/hooks/ub-gates.sh
+cp "$HERE/SKILL.md" .claude/skills/ub-mode-kotlin/SKILL.md
+for config in detekt.yml complexity-all.yml; do
+  if [[ -f "config/detekt/$config" ]]; then echo "kept     config/detekt/$config"
+  else cp "$HERE/examples/config/detekt/$config" "config/detekt/$config"; fi
+done
+
+echo "installed in $(pwd)"
+[[ -d "$(git rev-parse --git-dir 2>/dev/null)" ]] || echo "WARNING: not a Git repository; the hook's final check needs one (git init)"
+if git check-ignore -q "$TOOLS/scripts/gates" .claude/settings.json 2>/dev/null; then
+  echo "WARNING: this project's .gitignore hides some installed files. They work here, but not in"
+  echo "another clone or a Git worktree:"
+  git check-ignore "$TOOLS/scripts/gates" .claude/settings.json | sed 's/^/  /'
+fi
+cat <<TXT
+
+Left to do, once: add the Gradle plugins and their blocks (the gates call their tasks).
+  root build     $HERE/examples/root.build.gradle.kts
+  Android app    $HERE/examples/android-app/app/build.gradle.kts
+  Android lib    $HERE/examples/android-module/build.gradle.kts
+  KMP            $HERE/examples/kmp-module/build.gradle.kts
+  Kotlin/JVM     $HERE/examples/jvm-sample/build.gradle.kts
+
+Then check by hand, from the project root:
+  UB_MODULE=$MODULE UB_VARIANT=$VARIANT $TOOLS/scripts/gates
+
+and restart Claude Code in the project so that it loads the hook.
+TXT

@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""The state of the code and of the rules that judge it, for the agent hook.
+
+    changes snapshot             JSON on stdout (run from the project root)
+    changes get FILE KEY         one value of a snapshot: fingerprint, head
+    changes clean                exit 0 when Git sees no uncommitted Kotlin change
+    changes rules BEFORE AFTER   the rules changed between two snapshots; exit 1 when there are some
+
+Files are read, not Git's status, so committing hides nothing. The rules are the
+Detekt configuration, the vendored scripts, the hook and its settings, the
+kover/detekt/cpd/pitest parts of the build files, every @Suppress and every
+guard. Adding a guard or removing a @Suppress is not a change of the rules.
+"""
+import hashlib
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+from touched import EMPTY_TREE, git, sibling  # noqa: E402
+
+KOTLIN = ["*.kt", "*.kts"]
+CONFIG = [":(top)*detekt*.yml", ":(top)*detekt*.yaml", ":(top)*detekt/*", ":(top)*baseline*.xml"]
+BUILD = ["*.gradle.kts", "*.gradle"]
+GUARDS = "config/guards/"
+SUPPRESS = re.compile(r"@(file:)?Suppress(Warnings|Lint)?\b")
+GATE = re.compile(r"kover|detekt|\bcpd|pitest", re.IGNORECASE)
+
+
+def listed(patterns):
+    names = git("ls-files", "-z", "-co", "--exclude-standard", "--", *patterns).split("\0")
+    return sorted({n for n in names if n and Path(n).is_file()})
+
+
+def digest(path):
+    return hashlib.sha1(Path(path).read_bytes()).hexdigest()
+
+
+def tools():
+    """The gate files themselves; listed by hand because projects often ignore .claude/."""
+    home = Path(os.environ.get("UB_MODE_HOME") or "tools/ub-mode-kotlin")
+    found = [p for p in (home / "scripts").glob("*") if p.is_file()]
+    found += [p for p in (Path(".claude/settings.json"), Path(".claude/hooks/ub-gates.sh")) if p.is_file()]
+    return sorted(p.as_posix() for p in found)
+
+
+def lines(path):
+    return Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+
+
+def gate_lines(path):
+    """Lines of a build file that name a gate, and what is inside the blocks they open."""
+    depth = 0
+    for line in lines(path):
+        code = re.sub(r"(^|\s)//.*", "", line).strip()
+        if code and (depth or GATE.search(code)):
+            yield code
+            depth = max(0, depth + sum(code.count(c) for c in "{(") - sum(code.count(c) for c in "})"))
+
+
+def snapshot():
+    kotlin, build = listed(KOTLIN), listed(BUILD)
+    guards = [p for p in listed([GUARDS]) if Path(p).is_file()]
+    config = sorted(set(listed(CONFIG)) - set(kotlin) - set(guards)) + tools()
+    state = {
+        "files": {path: digest(path) for path in config},
+        "guards": {path: digest(path) for path in guards},
+        "build": [f"{path}: {line}" for path in build for line in gate_lines(path)],
+        "suppress": [f"{path}: {line.strip()}" for path in kotlin for line in lines(path) if SUPPRESS.search(line)],
+    }
+    # A commit changes no file, but one called "fix" owes a guard (scripts/guards).
+    subjects = git("log", "-n", "50", "--format=%s", check=False).splitlines()
+    code = {path: digest(path) for path in kotlin + build}
+    code["fixes"] = [s for s in subjects if sibling("guards").FIX.match(s)]
+    state["fingerprint"] = hashlib.sha1(json.dumps([state, code], sort_keys=True).encode()).hexdigest()
+    state["head"] = git("rev-parse", "--verify", "-q", "HEAD", check=False).strip() or EMPTY_TREE
+    return state
+
+
+def minus(left, right):
+    rest, kept = list(right), []
+    for item in left:
+        if item in rest:
+            rest.remove(item)
+        else:
+            kept.append(item)
+    return kept
+
+
+def changed_rules(old, new):
+    found = [f"~ {path}" for path in sorted(old["files"].keys() | new["files"].keys())
+             if old["files"].get(path) != new["files"].get(path)]
+    found += [f"~ {path}" for path in sorted(old["guards"]) if old["guards"][path] != new["guards"].get(path)]
+    found += [f"- {line}" for line in minus(old["build"], new["build"])]
+    found += [f"+ {line}" for line in minus(new["build"], old["build"]) + minus(new["suppress"], old["suppress"])]
+    return found
+
+
+def load(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def main(argv):
+    command, args = (argv[0] if argv else ""), argv[1:]
+    if command == "snapshot":
+        print(json.dumps(snapshot()))
+    elif command == "get" and len(args) == 2:
+        print(load(args[0])[args[1]])
+    elif command == "clean":
+        return 1 if git("status", "--porcelain", "--", *KOTLIN).strip() else 0
+    elif command == "rules" and len(args) == 2:
+        found = changed_rules(load(args[0]), load(args[1]))
+        print("\n".join(found))
+        return 1 if found else 0
+    else:
+        print(__doc__, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
