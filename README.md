@@ -31,16 +31,47 @@ gates that fail the build:
 | Cover the uncovered, kill the survivors, delete dead code | [mutator](https://github.com/unclebob/mutator) | [Pitest](https://pitest.org) (`info.solidsoft.pitest` for JVM, `pl.droidsonroids.pitest` for Android/KMP) + [`scripts/mutants`](scripts/mutants) |
 
 ```bash
-scripts/gates            # all gates, mutation testing included: before a commit, in CI
-scripts/gates --fast     # without mutation testing: after each edit (agent hook)
-UB_MODULE=:shared UB_VARIANT=Debug scripts/gates   # a KMP / Android module
+scripts/gates --diff           # judge the code this branch changed, committed or not
+scripts/gates --diff HEAD~3    # ... or the code changed since a commit
+scripts/gates --fast --diff    # without mutation testing: after each edit (agent hook)
+scripts/gates                  # the whole module, old code included
+UB_MODULE=:shared UB_VARIANT=Debug scripts/gates --diff   # a KMP / Android module
 ```
 
-`scripts/gates` runs detekt, tests + Kover, `crap`, `cpdCheck`, `dry`, then
-pitest + `mutants`. It keeps going after a failure so every problem comes back
-at once, and exits 1 naming the failed gates. The three scripts are standalone
-Python 3 (standard library only) with their own tests
+`scripts/gates` runs the guards (below), detekt, tests + Kover, `crap`,
+`cpdCheck`, `dry`, then pitest + `mutants`. It keeps going after a failure so
+every problem comes back at once, and exits 1 naming the failed gates. The
+scripts are standalone Python 3 (standard library only) with their own tests
 (`python3 -m unittest discover -s scripts/tests`).
+
+With `--diff`, a finding counts when the change wrote it: a changed line for
+Detekt, mutants and guards, a touched function for CRAP, `dry` and Detekt's
+whole-function rules, a changed line in either copy for CPD. The module's
+tests all run, and a red one fails wherever it is. Modules that depend on this
+one are not tested: run the gates there too (`UB_MODULE`).
+
+## Guards: a fixed defect cannot come back
+
+A rule in a Markdown file can be misread, skipped or forgotten. A guard is
+executable, and lives in `config/guards/<name>/guard.json` of your project:
+
+```json
+{"why": "the domain must not read the clock: pass the date in",
+ "pattern": "LocalDate\\s*\\.\\s*now\\s*\\(\\s*\\)", "paths": "*/domain/*.kt"}
+```
+
+with `bad.txt`, the defect the pattern must catch, and `good.txt`, the fix it must let
+through. Or, for a defect no pattern describes, a regression or architecture
+test that must stay in place and enabled:
+
+```json
+{"why": "a long ride crashed the odometer",
+ "test": "app/src/test/kotlin/dev/ubmode/garage/domain/GarageTest.kt", "name": "riding never overflows"}
+```
+
+`--diff` also fails when a commit called `fix` changes production Kotlin and
+the change adds no guard. What it does not prove: that the guarding test
+failed before the fix, or that a test keeps its assertions. Read those.
 
 Why each gate looks the way it does (bytecode versus source complexity, why no
 CPD token count equals dryer's 0.8, why open-source Pitest rather than the
@@ -50,40 +81,53 @@ Compose Multiplatform app: [docs/validation.md](docs/validation.md).
 
 ## Installation in a project
 
-1. **Skill.** Copy `SKILL.md` into your agent's skills directory as
-   `ub-mode-kotlin/SKILL.md` (for example
-   `~/.claude/skills/ub-mode-kotlin/SKILL.md`), then invoke `/ub-mode-kotlin`.
-2. **Scripts and Detekt config.** Vendor them into the project:
-   ```bash
-   mkdir -p <project>/tools/ub-mode-kotlin <project>/config/detekt
-   cp -r scripts <project>/tools/ub-mode-kotlin/
-   cp examples/config/detekt/*.yml <project>/config/detekt/
-   ```
-3. **Gradle.** Add the plugin versions from
-   [`examples/root.build.gradle.kts`](examples/root.build.gradle.kts) to the
-   root build, then the blocks of
-   [`examples/kmp-module`](examples/kmp-module/build.gradle.kts) (KMP with an
-   Android target), [`examples/android-module`](examples/android-module/build.gradle.kts)
-   (Android library) or [`examples/jvm-sample`](examples/jvm-sample/build.gradle.kts)
-   (pure Kotlin/JVM) to the module to gate.
-4. **Agent hook.** Copy [`examples/claude/hooks/ub-gates.sh`](examples/claude/hooks/ub-gates.sh)
-   to `.claude/hooks/` and merge [`examples/claude/settings.json`](examples/claude/settings.json)
-   into `.claude/settings.json` (add `"env": {"UB_MODULE": ":shared", "UB_VARIANT": "Debug"}`
-   for a KMP/Android module). After an edit of a Kotlin file Claude Code runs
-   `gates --fast`; before Claude ends its turn with Kotlin changes it runs the
-   full gates. A failure exits 2 and sends the report back to Claude.
-5. **CI.** Copy [`examples/github/workflows/ub-gates.yml`](examples/github/workflows/ub-gates.yml)
-   to `.github/workflows/` and make the `ub-gates` check required in branch
-   protection: a pull request that breaks a gate cannot be merged.
+On macOS or Linux, from a clone of this repository:
 
-On an existing code base, expect every gate to fail at first (see
-BikeManagerKmp in docs/validation.md). Narrow Pitest's `targetClasses` and
-`scripts/mutants --only` to the package you are working on, and widen them as
-it turns green.
+```bash
+./install ~/dev/my-app --module :shared --variant Debug
+```
+
+It copies the scripts to `tools/ub-mode-kotlin/`, the skill and the hook to
+`.claude/`, the Detekt configuration to `config/detekt/` (yours is kept if
+there is one), and registers the hook next to your own settings. Run it again
+to update.
+
+Then, once, add the plugin versions from
+[`examples/root.build.gradle.kts`](examples/root.build.gradle.kts) to the root
+build, and to the module the blocks of
+[`examples/kmp-module`](examples/kmp-module/build.gradle.kts) (KMP with an
+Android target), [`examples/android-app`](examples/android-app/app/build.gradle.kts)
+(Android application), [`examples/android-module`](examples/android-module/build.gradle.kts)
+(Android library) or [`examples/jvm-sample`](examples/jvm-sample/build.gradle.kts)
+(pure Kotlin/JVM). Commit, and restart Claude Code in the project.
+
+### What happens while an agent works
+
+* After each edit of a Kotlin file: `gates --fast` on what the session changed.
+* When Claude wants to finish: the full gates on what the session changed,
+  committed or not. A failure sends Claude back to work, three times at most;
+  then you get the verdict.
+* If the session changed the rules that judge it (Detekt configuration, gate
+  blocks of the build files, vendored scripts, hook, existing guards, a new
+  `@Suppress`), Claude is told to put them back. To change a rule, do it
+  yourself between two sessions.
+
+This stops an agent that forgets or takes a shortcut. It is not a sandbox: a
+process with your rights can still remove the hook. For another agent than
+Claude Code, run `scripts/gates --diff` yourself on what it leaves.
+
+### In CI, later
+
+[`examples/github/workflows/ub-gates.yml`](examples/github/workflows/ub-gates.yml)
+runs the whole-module gates on a pull request. Nothing above needs it.
+
+On an existing code base, expect the whole-module gates to fail at first (see
+BikeManagerKmp in docs/validation.md); `--diff` leaves that debt alone until
+its code is touched.
 
 ## Requirements
 
-JDK 17+, Gradle 8.x, Python 3 (tested with 3.13; standard library only), bash.
+JDK 17+, Gradle 8.x, Git, Python 3.8+ (standard library only), bash 3.2+ (the one macOS ships).
 Validated with Kotlin 2.3.0,
 AGP 8.13.2, Gradle 8.14.3, Kover 0.9.4 / JaCoCo 0.8.16, Detekt 1.23.8,
 CPD plugin 3.5 / PMD 7.30.0, Pitest 1.31.0.

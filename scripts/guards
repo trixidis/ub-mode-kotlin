@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Guards: a defect that was fixed once cannot come back.
+
+A guard is a directory config/guards/<name>/ with a guard.json, in one of two forms.
+
+  A forbidden shape of code, with the proof that the rule sees it:
+    {"why": "...", "pattern": "<regex>", "paths": "*/domain/*.kt"}      paths is optional
+    bad.txt    Kotlin the pattern must catch (the defect as it was)
+    good.txt   Kotlin the pattern must let through (the fix)
+  Comments are blanked before matching; test sources are skipped unless paths names them.
+
+  A regression or architecture test that must stay in place and enabled:
+    {"why": "...", "test": "app/src/test/kotlin/.../KmTest.kt", "name": "adding never overflows"}
+
+Fails when a guard is broken or proves nothing, when its pattern is found (with
+--diff: on a changed line), when its test is gone or disabled, and, with --diff,
+when a commit called "fix" changes production Kotlin without adding a guard.
+
+Exit codes: 0 all hold, 1 at least one does not, 2 usage error.
+"""
+import argparse
+import json
+import re
+import sys
+from fnmatch import fnmatch
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+import touched  # noqa: E402
+
+dry = touched.sibling("dry")
+FIX = re.compile(r"^(hot|bug)?fix(e[sd])?\b", re.IGNORECASE)
+DISABLED = re.compile(r"@(\w+\.)*(Ignore|Disabled)\b")
+
+
+def blank_comments(source):
+    """Same text, same offsets, comments replaced by spaces."""
+    out, pos = [], 0
+    while pos < len(source):
+        match = dry.TOKEN.match(source, pos)
+        kind = match.lastgroup if match else None
+        end = match.end() if match else pos + 1
+        if kind == "block_comment":
+            end = dry.skip_block_comment(source, pos)
+        text = source[pos:end]
+        out.append(re.sub(r"[^\n]", " ", text) if kind in ("block_comment", "line_comment") else text)
+        pos = end
+    return "".join(out)
+
+
+def is_test(name):
+    return any(dry.TEST_DIR.match(part) for part in Path(name).parts[:-1])
+
+
+def read(path):
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def load(folder):
+    """The guard, or a ValueError saying what is wrong with it."""
+    try:
+        guard = json.loads(read(folder / "guard.json"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"guard.json cannot be read: {error}") from error
+    if not isinstance(guard, dict) or not str(guard.get("why", "")).strip():
+        raise ValueError('guard.json needs a "why"')
+    if "pattern" in guard:
+        try:
+            guard["regex"] = re.compile(guard["pattern"], re.MULTILINE)
+        except re.error as error:
+            raise ValueError(f"pattern: {error}") from error
+        for name, wanted in (("bad.txt", True), ("good.txt", False)):
+            if not (folder / name).is_file():
+                raise ValueError(f"{name} is missing: it proves what the pattern catches or lets through")
+            if bool(guard["regex"].search(blank_comments(read(folder / name)))) != wanted:
+                raise ValueError(f"the pattern {'misses' if wanted else 'also catches'} {name}")
+    elif not (guard.get("test") and guard.get("name")):
+        raise ValueError('guard.json needs a "pattern", or a "test" and a "name"')
+    return guard
+
+
+def test_problem(guard, root):
+    path = root / guard["test"]
+    if not path.is_file():
+        return f"{guard['test']} is gone"
+    source = blank_comments(read(path))
+    found = re.search(r"\bfun\s+`?" + re.escape(guard["name"]) + r"`?\s*\(", source)
+    if not found:
+        return f"test '{guard['name']}' is gone from {guard['test']}"
+    annotations = re.split(r"[{}]", source[:found.start()])[-1]
+    on_class = source[:source.find("{")] if "{" in source else ""
+    if DISABLED.search(annotations) or DISABLED.search(on_class):
+        return f"test '{guard['name']}' is disabled in {guard['test']}"
+    return None
+
+
+def matches(guard, names, root, change):
+    for name in names:
+        if not fnmatch(name, guard["paths"]) if "paths" in guard else is_test(name):
+            continue
+        source = blank_comments(read(root / name))
+        for match in guard["regex"].finditer(source):
+            first = source.count("\n", 0, match.start()) + 1
+            last = first + match.group().rstrip("\n").count("\n")
+            if change is None or change.line(root / name, first, last):
+                yield f"{name}:{first}"
+
+
+def unguarded_fix(change, folder):
+    """A fix commit that changes production Kotlin while the diff adds no guard."""
+    if change.base == touched.EMPTY_TREE:
+        return None
+    for row in git_log(change.base):
+        sha, _, subject = row.partition(" ")
+        files = touched.git("show", "--format=", "--name-only", sha).splitlines()
+        if FIX.match(subject) and any(f.endswith(".kt") and not is_test(f) for f in files):
+            prefix = f":(top){folder.as_posix()}"
+            added = (touched.git("diff", "--name-only", "--diff-filter=A", change.base, "--", prefix)
+                     + touched.git("ls-files", "-o", "--exclude-standard", "--full-name", "--", prefix))
+            return None if "guard.json" in added else f"{sha[:9]} \"{subject}\""
+    return None
+
+
+def git_log(base):
+    return touched.git("log", "--no-merges", "--format=%H %s", f"{base}..HEAD").splitlines()
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--dir", default="config/guards", help="from the Git root's or the current directory")
+    touched.add_option(parser)
+    args = parser.parse_args(argv)
+    try:
+        change = touched.from_option(args.diff)
+        root = Path(touched.git("rev-parse", "--show-toplevel").strip()).resolve()
+        project = Path.cwd().resolve()
+        names = [n for n in touched.git("ls-files", "-z", "-co", "--exclude-standard", "--", "*.kt").split("\0")
+                 if n and Path(n).is_file()]
+        home = project / args.dir
+        folders = sorted(p for p in home.glob("*") if p.is_dir()) if home.is_dir() else []
+        problems = []
+        for folder in folders:
+            try:
+                guard = load(folder)
+            except ValueError as error:
+                problems.append(f"{folder.name}: {error}")
+                continue
+            if "regex" in guard:
+                places = list(matches(guard, names, project, change))
+                problems += [f"{folder.name}: {place}  {guard['why']}" for place in places]
+            else:
+                problem = test_problem(guard, project)
+                problems += [f"{folder.name}: {problem}  {guard['why']}"] if problem else []
+        fix = unguarded_fix(change, home.relative_to(root)) if change else None
+        if fix:
+            problems.append(f"{fix} fixes a defect but nothing stops it from coming back: add {args.dir}/<name>/")
+    except SystemExit as stop:
+        print(stop.code, file=sys.stderr)
+        return 2
+    print("\n".join(problems + [f"guards: {'FAIL' if problems else 'OK'} - {len(folders)} guard(s), "
+                                f"{len(problems)} problem(s)"]))
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -117,3 +117,19 @@ under 1 s.
   validation routed Maven Central through Google's mirror
   (`maven-central.storage-download.googleapis.com`) with a Gradle init script;
   cache `~/.gradle` in CI to avoid it.
+
+## 4. `--diff` on BikeManagerKmp `:shared`
+
+Same project (commit `f3b62f4`), set up with `./install` and the KMP blocks,
+under bash 3.2 on Linux, 4 cores. The whole module still fails on old debt;
+only the change is judged:
+
+| change | result | time |
+|---|---|---|
+| `bikeAgeLabel`, four returns, bare numbers, no test | FAIL: detekt 4, crap 1, mutants 10 | 472 s, first build |
+| `isVintage` with its test | OK, 3 of 3 mutants killed | 55 s |
+| the same, edited, with `--fast` | OK | 27 s |
+
+Not validated: a Mac, and a live Claude Code session (the hook was fed
+simulated events). BikeManagerKmp's `.gitignore` hides `scripts/` and
+`.claude/`, so the installed files stay local to that clone; `install` says so.

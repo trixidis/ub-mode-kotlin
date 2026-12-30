@@ -217,9 +217,17 @@ def nested(a, b):
                                  or b.span[0] <= a.span[0] <= a.span[1] <= b.span[1])
 
 
+def judged(change, a, b):
+    """With --diff, a pair counts when the change touches one of its functions."""
+    return change is None or any((u.line, u.line + u.lines - 1) == span[1:]
+                                 for u in (a, b) for span in change.functions(u.path))
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("paths", nargs="*", default=["."], help="files or directories (default .)")
+    parser.add_argument("--diff", metavar="BASE", nargs="?", const="",
+                        help="judge only pairs with a function changed since BASE (default: the main branch)")
     parser.add_argument("--threshold", type=float, default=0.8)
     parser.add_argument("--min-lines", type=int, default=4, help="ignore shorter functions (default 4)")
     parser.add_argument("-k", type=int, default=5, help="fingerprint length in tokens (default 5)")
@@ -239,6 +247,11 @@ def main(argv):
     found = sorted(((jaccard(a.prints, b.prints), a, b) for a, b in combinations(units, 2)
                     if not nested(a, b)), key=lambda p: (-p[0], p[1].path, p[1].line))
     found = [p for p in found if p[0] >= args.threshold]
+    if args.diff is not None:
+        sys.dont_write_bytecode = True
+        from touched import Touched   # here, because touched reads functions with this script
+        change = Touched(args.diff or None)
+        found = [p for p in found if judged(change, p[1], p[2])]
     if args.json:
         view = lambda u: {"function": u.function, "path": u.path, "line": u.line, "lines": u.lines}
         print(json.dumps({"threshold": args.threshold, "units": len(units),
