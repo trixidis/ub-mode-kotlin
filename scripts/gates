@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # ub-mode-kotlin "Then Make it Right" gates, in one deterministic run.
 #
-#   scripts/gates           all gates, mutation testing included (CI, before a commit)
-#   scripts/gates --fast    everything but mutation testing (agent hook after an edit)
+#   scripts/gates                  all gates, mutation testing included, on the whole module
+#   scripts/gates --diff [BASE]    judge only the Kotlin code changed since BASE, committed
+#                                  or not (default: since the branch left the main branch)
+#   scripts/gates --fast           everything but mutation testing; combines with --diff
+#
+# With --diff the module is still built and all its tests run, because coverage
+# and mutation need them: a red test fails wherever it is. What is judged is the diff.
 #
 # Run from the Gradle root of the project. Configuration (environment):
 #   UB_MODULE        Gradle path of the module to check   (default: root project, e.g. :shared)
@@ -14,11 +19,22 @@
 #
 # Exit 0 when every gate passes, 1 when at least one fails. Each failing gate
 # prints what to fix; the run goes on so the whole picture comes back at once.
+#
+# Runs on the bash 3.2 of macOS, where an empty "${array[@]}" is an error under
+# `set -u`: hence the ${array[@]+"${array[@]}"} below.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FAST=false
-[[ "${1:-}" == "--fast" ]] && FAST=true
+DIFF=()
+while (( $# )); do
+  case "$1" in
+    --fast) FAST=true ;;
+    --diff) DIFF=("--diff="); if [[ -n "${2:-}" && "$2" != --* ]]; then DIFF=("--diff=$2"); shift; fi ;;
+    *) echo "gates: unknown option $1 (see the top of $0)" >&2; exit 2 ;;
+  esac
+  shift
+done
 
 MODULE="${UB_MODULE:-}"
 VARIANT="${UB_VARIANT:-}"
@@ -31,40 +47,67 @@ read -r -a DRY_ARGS <<< "${UB_DRY_ARGS:-}"
 read -r -a MUTANTS_ARGS <<< "${UB_MUTANTS_ARGS:-}"
 variant_lower="$(tr '[:upper:]' '[:lower:]' <<< "${VARIANT:0:1}")${VARIANT:1}"
 
-failed=()
+failed=" "
 gate() {  # gate <name> <command...>
   local name="$1"; shift
   echo "::group::ub-gate $name" >&2
-  if "$@"; then echo "ub-gate $name: OK" >&2; else failed+=("$name"); echo "ub-gate $name: FAIL" >&2; fi
+  if "$@"; then echo "ub-gate $name: OK" >&2; else failed+="$name "; echo "ub-gate $name: FAIL" >&2; fi
   echo "::endgroup::" >&2
 }
-passed() { [[ ! " ${failed[*]} " =~ " $1 " ]]; }
+passed() { [[ "$failed" != *" $1 "* ]]; }
+finish() {
+  if [[ "$failed" != " " ]]; then
+    failed="${failed# }"
+    echo "ub-gates: FAIL (${failed% })" >&2
+    exit 1
+  fi
+  echo "ub-gates: OK" >&2
+  exit 0
+}
 task() { echo "$MODULE:$1"; }
-run_gradle() { "$GRADLE" --console=plain -q "${GRADLE_ARGS[@]}" "$@"; }
+run_gradle() { "$GRADLE" --console=plain -q ${GRADLE_ARGS[@]+"${GRADLE_ARGS[@]}"} "$@"; }
 first_file() { for f in "$@"; do [[ -f "$f" ]] && { echo "$f"; return 0; }; done; echo "$1"; }
+judge() { python3 "$HERE/$1" ${DIFF[@]+"${DIFF[@]}"} "${@:2}"; }
 
-gate detekt run_gradle "$(task detekt)"
+# A Gradle check that fails on the whole module; with --diff its report is
+# filtered instead. No report after a failure means the task itself broke.
+report_gate() {  # report_gate <findings tool> <task> <xml report>
+  if (( ! ${#DIFF[@]} )); then run_gradle "$(task "$2")"; return; fi
+  rm -f "$3"
+  local log status=0
+  log="$(run_gradle "$(task "$2")" 2>&1)" || status=$?
+  if [[ -f "$3" ]]; then python3 "$HERE/findings" "$1" "$3" "${DIFF[@]}"; return; fi
+  (( status == 0 )) || echo "$log"
+  return "$status"
+}
+
+gate guards judge guards
+
+if (( ${#DIFF[@]} )); then
+  BASE="${DIFF[0]#--diff=}"
+  TOUCHED="$(python3 "$HERE/touched.py" "$BASE")"; status=$?
+  if [[ $status == 1 && -z "$TOUCHED" ]]; then echo "ub-gates: no Kotlin change to judge" >&2; finish; fi
+  (( status == 0 )) || { failed+="diff "; finish; }
+fi
+
+gate detekt report_gate detekt detekt "$DIR/build/reports/detekt/detekt.xml"
 
 # Tests run here; the coverage report only means something if they pass.
 gate tests+kover run_gradle "$(task "koverXmlReport$VARIANT")"
 if passed tests+kover; then
   KOVER_XML="$(first_file "$DIR/build/reports/kover/report$VARIANT.xml" "$DIR/build/reports/kover/report.xml")"
-  gate crap python3 "$HERE/crap" "${CRAP_ARGS[@]}" "$KOVER_XML"
+  gate crap judge crap ${CRAP_ARGS[@]+"${CRAP_ARGS[@]}"} "$KOVER_XML"
 fi
 
-gate cpd run_gradle "$(task cpdCheck)"
-gate dry python3 "$HERE/dry" "${DRY_ARGS[@]}" "$SRC"
+gate cpd report_gate cpd cpdCheck "$DIR/build/reports/cpd/cpdCheck.xml"
+gate dry judge dry ${DRY_ARGS[@]+"${DRY_ARGS[@]}"} "$SRC"
 
 if ! $FAST; then
   gate pitest run_gradle "$(task "pitest$VARIANT")"
   if passed pitest; then
     PIT_XML="$(first_file "$DIR/build/reports/pitest/$variant_lower/mutations.xml" "$DIR/build/reports/pitest/mutations.xml")"
-    gate mutants python3 "$HERE/mutants" "${MUTANTS_ARGS[@]}" "$PIT_XML"
+    gate mutants judge mutants ${MUTANTS_ARGS[@]+"${MUTANTS_ARGS[@]}"} "$PIT_XML"
   fi
 fi
 
-if (( ${#failed[@]} )); then
-  echo "ub-gates: FAIL (${failed[*]})" >&2
-  exit 1
-fi
-echo "ub-gates: OK" >&2
+finish

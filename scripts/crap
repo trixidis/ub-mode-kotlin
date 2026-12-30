@@ -19,6 +19,9 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass, asdict
 from pathlib import Path
 
+sys.dont_write_bytecode = True
+import touched  # noqa: E402
+
 # Bytecode the compiler writes on our behalf; scoring it would punish code nobody wrote.
 GENERATED = [
     r"\$default$",        # default-argument bridge
@@ -126,6 +129,7 @@ def skipper(args):
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("reports", nargs="+", help="Kover/JaCoCo XML report(s)")
+    touched.add_option(parser)
     parser.add_argument("--threshold", type=float, default=10, help="fail on CRAP >= threshold (default 10)")
     parser.add_argument("--coverage", choices=["line", "branch", "instruction"], default="line")
     parser.add_argument("--detekt", action="append", default=[], metavar="XML",
@@ -141,6 +145,16 @@ def parse_args(argv):
     return parser.parse_args(argv)
 
 
+def in_diff(function, change):
+    owner, _, name = function.function.rpartition(".")
+    for path in change.compiled(owner, function.source):
+        if function.line and change.in_function(path, function.line):
+            return True
+        if not function.line and base_name(name) in {f.rpartition(".")[2] for f, _, _ in change.functions(path)}:
+            return True   # Kover's own engine gives no line
+    return False
+
+
 def collect(args):
     missing = [r for r in args.reports + args.detekt if not Path(r).is_file()]
     if missing:
@@ -150,6 +164,9 @@ def collect(args):
     qualified_skip = [re.compile(p) for p in args.exclude]
     functions = [f for report in args.reports for f in read_report(report, args, detekt, skip)
                  if not any(p.search(f.function) for p in qualified_skip)]
+    change = touched.from_option(args.diff)
+    if change:
+        functions = [f for f in functions if in_diff(f, change)]
     return sorted(functions, key=lambda f: (-f.crap, f.function))
 
 

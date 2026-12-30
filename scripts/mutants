@@ -11,7 +11,9 @@ Exit codes: 0 nothing left to do, 1 survivors or uncovered mutants remain,
 import argparse
 import sys
 import xml.etree.ElementTree as ET
-from pathlib import Path
+
+sys.dont_write_bytecode = True
+import touched  # noqa: E402
 
 DETECTED = {"KILLED", "TIMED_OUT", "MEMORY_ERROR", "RUN_ERROR"}
 IGNORED = {"NON_VIABLE", "STARTED", "NOT_STARTED"}
@@ -30,15 +32,23 @@ def read(path):
     for node in root.iter("mutation"):
         yield {
             "status": node.get("status", ""),
+            "class": text(node, "mutatedClass"),
             "function": f"{text(node, 'mutatedClass')}.{text(node, 'mutatedMethod')}",
             "where": f"{text(node, 'sourceFile')}:{text(node, 'lineNumber')}",
             "what": text(node, "description") or text(node, "mutator").rsplit(".", 1)[-1],
         }
 
 
+def in_diff(mutant, change):
+    source, _, line = mutant["where"].rpartition(":")
+    return change is None or any(change.line(path, int(line or 0))
+                                 for path in change.compiled(mutant["class"], source))
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("reports", nargs="+", help="Pitest mutations.xml file(s)")
+    touched.add_option(parser)
     parser.add_argument("--allow-uncovered", action="store_true",
                         help="do not fail on NO_COVERAGE (survivors still fail)")
     parser.add_argument("--only", action="append", default=[], metavar="PREFIX",
@@ -49,8 +59,9 @@ def parse_args(argv):
 def main(argv):
     args = parse_args(argv)
     try:
+        change = touched.from_option(args.diff)
         mutants = [m for report in args.reports for m in read(report)
-                   if m["status"] not in IGNORED
+                   if m["status"] not in IGNORED and in_diff(m, change)
                    and (not args.only or any(m["function"].startswith(p) for p in args.only))]
     except SystemExit as stop:
         print(stop.code, file=sys.stderr)

@@ -27,7 +27,7 @@ if (( $# )); then names=("$@"); else
 fi
 
 placed=()
-cleanup() { for f in "${placed[@]}"; do rm -f "$APP/$f"; done; placed=(); }
+cleanup() { for f in ${placed[@]+"${placed[@]}"}; do rm -f "$APP/$f"; done; placed=(); }
 trap cleanup EXIT
 
 normalize() { tr ' ' '\n' | grep -v '^$' | sort | tr '\n' ' ' | sed 's/ $//'; }
@@ -46,7 +46,7 @@ check() {
     results+=("FAIL  $name  expected: [${expected}]  got: [${failed}]  (see $log)")
     mismatches=$((mismatches + 1))
   fi
-  echo "${results[-1]}" >&2
+  echo "${results[${#results[@]}-1]}" >&2
 }
 
 if $baseline; then check baseline ""; fi

@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Detekt and CPD findings that belong to a diff.
+
+Both Gradle tasks fail on the whole module. This reads their XML reports and
+fails only on a finding the change is responsible for:
+  Detekt  on a changed line, or about a whole function (complexity, length) the change touches
+  CPD     a copied block with at least one changed line in one of its copies
+
+Exit codes: 0 none, 1 at least one, 2 usage error (missing or unreadable report).
+"""
+import argparse
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+import touched  # noqa: E402
+
+
+def load(path):
+    try:
+        return ET.parse(path).getroot()
+    except (OSError, ET.ParseError) as error:
+        raise SystemExit(f"findings: cannot read {path}: {error}") from error
+
+
+def tagged(node, name):
+    """Children by tag, whatever the namespace (PMD 7 declares one)."""
+    return [n for n in node.iter() if n.tag.rpartition("}")[2] == name]
+
+
+def detekt(path, change):
+    for file in tagged(load(path), "file"):
+        source = Path(file.get("name", ""))
+        for error in tagged(file, "error"):
+            line = int(error.get("line") or 0)
+            if change.line(source, line) or change.declares(source, line):
+                rule = error.get("source", "").rpartition(".")[2]
+                yield f"{source}:{line}  {rule}: {error.get('message', '')}"
+
+
+def cpd(path, change):
+    for copy in tagged(load(path), "duplication"):
+        places = [(f.get("path", ""), int(f.get("line")), int(f.get("endline") or f.get("line")))
+                  for f in tagged(copy, "file")]
+        if any(change.line(*place) for place in places):
+            where = " and ".join(f"{name}:{first}-{last}" for name, first, last in places)
+            yield f"{copy.get('tokens')} copied tokens: {where}"
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("tool", choices=["detekt", "cpd"])
+    parser.add_argument("report")
+    touched.add_option(parser)
+    args = parser.parse_args(argv)
+    try:
+        found = list({"detekt": detekt, "cpd": cpd}[args.tool](args.report, touched.Touched(args.diff or None)))
+    except SystemExit as stop:
+        print(stop.code, file=sys.stderr)
+        return 2
+    print("\n".join(found + [f"{args.tool}: {'FAIL' if found else 'OK'} - {len(found)} finding(s) in the diff"]))
+    return 1 if found else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
